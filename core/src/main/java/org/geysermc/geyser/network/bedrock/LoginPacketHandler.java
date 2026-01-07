@@ -41,6 +41,7 @@ import org.cloudburstmc.protocol.bedrock.packet.LoginPacket;
 import org.cloudburstmc.protocol.bedrock.packet.NetworkSettingsPacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayStatusPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RequestNetworkSettingsPacket;
+import org.cloudburstmc.protocol.bedrock.packet.SubClientLoginPacket;
 import org.cloudburstmc.protocol.common.PacketSignal;
 import org.cloudburstmc.protocol.common.util.Zlib;
 import org.geysermc.geyser.Constants;
@@ -63,7 +64,7 @@ public class LoginPacketHandler extends LoggingPacketHandler {
     private static final String ENCRYPTED_INPUT_MARKER = "geyser-encrypted-input-marker";
 
     private final CompressionStrategy compressionStrategy;
-    private Stage stage = Stage.NETWORK_SETTINGS;
+    private Stage stage;
     /**
      * Whether a batch has been read through the decryptor.
      */
@@ -72,6 +73,7 @@ public class LoginPacketHandler extends LoggingPacketHandler {
 
     public LoginPacketHandler(GeyserImpl geyser, GeyserSession session) {
         super(geyser, session);
+        this.stage = session.isSubClient() ? Stage.SUB_CLIENT_LOGIN : Stage.NETWORK_SETTINGS;
 
         ZlibCompression compression = new ZlibCompression(Zlib.RAW);
         compression.setLevel(this.geyser.config().advanced().bedrock().compressionLevel());
@@ -176,6 +178,14 @@ public class LoginPacketHandler extends LoggingPacketHandler {
     }
 
     @Override
+    public PacketSignal handle(SubClientLoginPacket packet) {
+        stage = Stage.DONE;
+        UpstreamPacketHandler handler = new UpstreamPacketHandler(geyser, session);
+        session.getUpstream().getSession().setPacketHandler(handler);
+        return handler.handle(packet);
+    }
+
+    @Override
     public PacketSignal handle(ClientToServerHandshakePacket packet) {
         stage = Stage.DONE;
         finishLogin();
@@ -231,6 +241,7 @@ public class LoginPacketHandler extends LoggingPacketHandler {
          * Accepts the handshake only once it is read through the decryptor.
          */
         HANDSHAKE(ClientToServerHandshakePacket.class),
+        SUB_CLIENT_LOGIN(SubClientLoginPacket.class),
         /**
          * Handed to {@link UpstreamPacketHandler}, or disconnected.
          */

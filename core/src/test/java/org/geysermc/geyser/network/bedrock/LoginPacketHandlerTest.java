@@ -37,6 +37,7 @@ import org.cloudburstmc.protocol.bedrock.packet.CommandRequestPacket;
 import org.cloudburstmc.protocol.bedrock.packet.LoginPacket;
 import org.cloudburstmc.protocol.bedrock.packet.RequestNetworkSettingsPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ServerboundLoadingScreenPacket;
+import org.cloudburstmc.protocol.bedrock.packet.SubClientLoginPacket;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.registry.BlockRegistries;
 import org.geysermc.geyser.registry.Registries;
@@ -154,6 +155,21 @@ class LoginPacketHandlerTest {
         }
     }
 
+    @Test
+    void splitScreenGuestHandsOverOnItsSubClientLogin() {
+        Connection connection = new Connection(false, true);
+        connection.handle(new SubClientLoginPacket());
+        connection.assertHandedOver();
+    }
+
+    @Test
+    void onlySubClientLoginComesFirstForASplitScreenGuest() {
+        for (BedrockPacket packet : List.of(requestNetworkSettings(), login(), new CommandRequestPacket())) {
+            new Connection(false, true).assertDisconnectsOn(packet);
+        }
+        new Connection(true).assertDisconnectsOn(new SubClientLoginPacket());
+    }
+
     private static RequestNetworkSettingsPacket requestNetworkSettings() {
         RequestNetworkSettingsPacket packet = new RequestNetworkSettingsPacket();
         packet.setProtocolVersion(VERSION);
@@ -174,7 +190,12 @@ class LoginPacketHandlerTest {
         private final LoginPacketHandler handler;
 
         Connection(boolean encrypted) {
+            this(encrypted, false);
+        }
+
+        Connection(boolean encrypted, boolean subClient) {
             when(session.xuid()).thenReturn("1");
+            when(session.isSubClient()).thenReturn(subClient);
             when(session.isClosed()).thenAnswer(call -> closed.get());
             doAnswer(call -> {
                 closed.set(true);

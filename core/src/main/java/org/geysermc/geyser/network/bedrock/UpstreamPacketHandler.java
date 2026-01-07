@@ -29,7 +29,9 @@ import io.netty.buffer.Unpooled;
 import org.cloudburstmc.math.vector.Vector2f;
 import org.cloudburstmc.protocol.bedrock.data.ResourcePackType;
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket;
+import org.cloudburstmc.protocol.bedrock.packet.DisconnectPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ModalFormResponsePacket;
+import org.cloudburstmc.protocol.bedrock.packet.PlayStatusPacket;
 import org.cloudburstmc.protocol.bedrock.packet.PlayerAuthInputPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ResourcePackChunkDataPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ResourcePackChunkRequestPacket;
@@ -38,8 +40,10 @@ import org.cloudburstmc.protocol.bedrock.packet.ResourcePackDataInfoPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ResourcePackStackPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ResourcePacksInfoPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetTitlePacket;
+import org.cloudburstmc.protocol.bedrock.packet.SubClientLoginPacket;
 import org.cloudburstmc.protocol.common.PacketSignal;
 import org.geysermc.geyser.GeyserImpl;
+import org.geysermc.geyser.api.event.bedrock.SessionInitializeEvent;
 import org.geysermc.geyser.api.network.AuthType;
 import org.geysermc.geyser.api.pack.PackCodec;
 import org.geysermc.geyser.api.pack.ResourcePack;
@@ -49,11 +53,13 @@ import org.geysermc.geyser.event.type.SessionLoadResourcePacksEventImpl;
 import org.geysermc.geyser.pack.GeyserResourcePack;
 import org.geysermc.geyser.pack.ResourcePackHolder;
 import org.geysermc.geyser.pack.url.GeyserUrlPackCodec;
+import org.geysermc.geyser.registry.BlockRegistries;
 import org.geysermc.geyser.registry.Registries;
 import org.geysermc.geyser.registry.loader.ResourcePackLoader;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.session.PendingMicrosoftAuthentication;
 import org.geysermc.geyser.text.GeyserLocale;
+import org.geysermc.geyser.util.LoginEncryptionUtils;
 import org.geysermc.geyser.util.MathUtils;
 
 import java.io.IOException;
@@ -92,6 +98,15 @@ public class UpstreamPacketHandler extends LoggingPacketHandler {
         return translateAndDefault(packet);
     }
 
+    @Override
+    public PacketSignal handle(DisconnectPacket packet) {
+        if (!session.isSubClient()) {
+            return super.handle(packet);
+        }
+        session.disconnect(packet.getKickMessage() != null ? packet.getKickMessage() : "Client disconnected");
+        return PacketSignal.HANDLED;
+    }
+
     /**
      * Starts the resource pack phase, once {@link LoginPacketHandler} has finished the login.
      */
@@ -116,6 +131,68 @@ public class UpstreamPacketHandler extends LoggingPacketHandler {
         session.sendUpstreamPacket(resourcePacksInfo);
 
         GeyserLocale.loadGeyserLocale(session.locale());
+    }
+
+    @Override
+    public PacketSignal handle(SubClientLoginPacket subClientLoginPacket) {
+        if (geyser.isShuttingDown() || geyser.isReloading()) {
+            session.disconnect(GeyserLocale.getLocaleStringLog("geyser.core.shutdown.kick.message"));
+            return PacketSignal.HANDLED;
+        }
+
+        if (!session.isSubClient() || LoginEncryptionUtils.primarySessionOnSameConsole(session) == null) {
+            session.disconnect("Unexpected sub-client login");
+            return PacketSignal.HANDLED;
+        }
+
+        if (!session.isClosed() && session.getAuthData() != null) {
+            session.disconnect("Rejoining split-screen");
+        }
+        if (session.isClosed()) {
+            replaceSession(new GeyserSession(geyser, session.getUpstream().getSession(), session.getTickEventLoop()));
+        }
+
+        if (!LoginEncryptionUtils.setupSubClientSession(session, subClientLoginPacket)) {
+            session.disconnect("Failed to authenticate sub-client");
+            return PacketSignal.HANDLED;
+        }
+
+        GeyserSession existingSession = geyser.getSessionManager().sessionByXuid(session.xuid());
+        if (existingSession != null && existingSession.isSubClient()
+                && existingSession.getUpstream().getSession().getPeer() == session.getUpstream().getSession().getPeer()) {
+            existingSession.disconnect("Rejoining split-screen");
+            existingSession = null;
+        }
+        if (existingSession != null || geyser.getSessionManager().isXuidAlreadyPending(session.xuid())) {
+            session.disconnect(GeyserLocale.getLocaleStringLog("geyser.auth.already_loggedin", session.bedrockUsername()));
+            return PacketSignal.HANDLED;
+        }
+
+        int protocolVersion = session.getUpstream().getSession().getCodec().getProtocolVersion();
+        session.setBlockMappings(BlockRegistries.BLOCKS.forVersion(protocolVersion));
+        session.setItemMappings(Registries.ITEMS.forVersion(protocolVersion));
+
+        geyser.getSessionManager().addPendingSession(session);
+        geyser.eventBus().fire(new SessionInitializeEvent(session));
+
+        PlayStatusPacket playStatus = new PlayStatusPacket();
+        playStatus.setStatus(PlayStatusPacket.Status.LOGIN_SUCCESS);
+        session.sendUpstreamPacket(playStatus);
+
+        finishedResourcePackSending = true;
+
+        GeyserLocale.loadGeyserLocale(session.locale());
+
+        if (geyser.config().java().authType() != AuthType.ONLINE) {
+            session.authenticate(session.getAuthData().name());
+        } else if (!couldLoginUserByName(session.getAuthData().name())) {
+            session.connect();
+        }
+
+        geyser.getLogger().info(GeyserLocale.getLocaleStringLog("geyser.network.connect", session.getAuthData().name() +
+            " (" + protocolVersion + ") [SUB-CLIENT]"));
+
+        return PacketSignal.HANDLED;
     }
 
     @Override

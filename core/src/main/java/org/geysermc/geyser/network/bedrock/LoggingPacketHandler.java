@@ -40,11 +40,15 @@ import org.geysermc.geyser.text.GeyserLocale;
  */
 public class LoggingPacketHandler implements BedrockPacketHandler {
     protected final GeyserImpl geyser;
-    protected final GeyserSession session;
+    protected GeyserSession session;
 
     LoggingPacketHandler(GeyserImpl geyser, GeyserSession session) {
         this.geyser = geyser;
         this.session = session;
+    }
+
+    protected void replaceSession(GeyserSession newSession) {
+        this.session = newSession;
     }
 
     PacketSignal defaultHandler(BedrockPacket packet) {

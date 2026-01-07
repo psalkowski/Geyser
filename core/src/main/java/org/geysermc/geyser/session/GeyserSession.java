@@ -274,6 +274,8 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
     private final GeyserImpl geyser;
     private final UpstreamSession upstream;
     private DownstreamSession downstream;
+    @Setter
+    private GeyserSession parentSession;
     /**
      * The loop where all packets and ticking is processed to prevent concurrency issues.
      * If this is manually called, ensure that any exceptions are properly handled.
@@ -1285,7 +1287,7 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
             }
 
             // Disconnect upstream if necessary
-            if (!upstream.isClosed()) {
+            if (ownsUpstreamConnection() && !upstream.isClosed()) {
                 upstream.disconnect(disconnectEvent.disconnectReason());
             }
 
@@ -1391,6 +1393,11 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
      * Called every Minecraft tick.
      */
     protected void tick() {
+        if (parentSession != null && parentSession.isClosed()) {
+            disconnect("Parent session closed");
+            return;
+        }
+
         try {
             inventoryClicksLeft = ClickPlan.MAX_CLICKS_PER_TICK;
             pistonCache.tick();
@@ -2654,6 +2661,14 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource, Jav
     @Override
     public boolean isLinked() {
         return false; //todo
+    }
+
+    public boolean isSubClient() {
+        return upstream.getSession().isSubClient();
+    }
+
+    private boolean ownsUpstreamConnection() {
+        return !isSubClient();
     }
 
     @SuppressWarnings("ConstantConditions") // Need to enforce the parameter annotations
