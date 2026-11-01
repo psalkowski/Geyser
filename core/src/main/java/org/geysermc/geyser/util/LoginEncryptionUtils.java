@@ -25,6 +25,7 @@
 
 package org.geysermc.geyser.util;
 
+import io.netty.channel.Channel;
 import net.raphimc.minecraftauth.msa.model.MsaDeviceCode;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.protocol.bedrock.BedrockPeer;
@@ -47,6 +48,7 @@ import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.network.bedrock.CodecProcessor;
 import org.cloudburstmc.netty.util.nethernet.TransportIdentityBinding;
 import org.geysermc.geyser.network.bedrock.nethernet.NetherNetPeer;
+import org.geysermc.geyser.network.bedrock.nethernet.NetherNetServer;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.session.auth.AuthData;
 import org.geysermc.geyser.session.auth.BedrockClientData;
@@ -183,10 +185,11 @@ public class LoginEncryptionUtils {
 
             // A proxy re-signs the chain with its own key, so the two only line up for a direct client.
             // Every other transport binds the chain through the encryption handshake below instead.
+            Channel transport = session.getUpstream().getSession().getPeer().getChannel();
             if (!geyser.config().advanced().bedrock().useWaterdogpeForwarding()
-                    && session.getUpstream().getSession().getPeer() instanceof NetherNetPeer) {
-                if (refusedByBinding(geyser, session, TransportIdentityBinding.mismatch(
-                        session.getUpstream().getSession().getPeer().getChannel(), identityPublicKey))) {
+                    && session.getUpstream().getSession().getPeer() instanceof NetherNetPeer
+                    && !answersOurLanAdvertisement(geyser, transport, data)) {
+                if (refusedByBinding(geyser, session, TransportIdentityBinding.mismatch(transport, identityPublicKey))) {
                     return false;
                 }
             }
@@ -254,6 +257,13 @@ public class LoginEncryptionUtils {
         SecretKey encryptionKey = EncryptionUtils.getSecretKey(serverKeyPair.getPrivate(), key, token);
         session.getUpstream().getSession().enableEncryption(encryptionKey);
         return true;
+    }
+
+    private static boolean answersOurLanAdvertisement(GeyserImpl geyser, Channel transport, BedrockClientData data) {
+        NetherNetServer server = geyser.getNetherNetServer();
+        return server != null
+            && TransportIdentityBinding.state(transport) == TransportIdentityBinding.State.NONE
+            && server.isLanNonce(data.getNonce());
     }
 
     /**

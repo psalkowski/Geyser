@@ -13,6 +13,7 @@ import org.cloudburstmc.protocol.bedrock.util.ChainValidationResult;
 import org.cloudburstmc.protocol.bedrock.util.EncryptionUtils;
 import org.geysermc.geyser.network.bedrock.CodecProcessor;
 import org.geysermc.geyser.network.bedrock.nethernet.NetherNetPeer;
+import org.geysermc.geyser.network.bedrock.nethernet.NetherNetServer;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.session.auth.AuthData;
 import org.geysermc.geyser.text.GeyserLocale;
@@ -45,6 +46,54 @@ class LoginIdentityBindingTest {
     @Test
     void invalidClientSignatureCannotConsumeTransportBinding() throws Exception {
         run(true, false, true, false);
+    }
+
+    @Test
+    void lanLoginWithoutBindingNeedsTheAdvertisedNonce() throws Exception {
+        lanLogin("\"Nonce\":\"advertised\",", true);
+        lanLogin("\"Nonce\":\"stale\",", false);
+        lanLogin("", false);
+    }
+
+    private void lanLogin(String nonceField, boolean accepted) throws Exception {
+        KeyPair login = EncryptionUtils.createKeyPair();
+        var channel = mock(NetherNetChildChannel.class);
+        var attributes = new DefaultAttributeMap();
+        when(channel.attr(any())).thenAnswer(call -> attributes.attr(call.getArgument(0)));
+        var session = mock(GeyserSession.class, RETURNS_DEEP_STUBS);
+        var peer = mock(NetherNetPeer.class);
+        when(peer.getChannel()).thenReturn(channel);
+        when(session.getUpstream().getSession().getPeer()).thenReturn(peer);
+        when(session.getGeyser().config().advanced().bedrock().validateBedrockLogin()).thenReturn(true);
+        var server = mock(NetherNetServer.class);
+        when(server.isLanNonce(any())).thenAnswer(call -> "advertised".equals(call.getArgument(0)));
+        when(session.getGeyser().getNetherNetServer()).thenReturn(server);
+
+        var payload = new CertificateChainPayload(List.of("service-validated-fixture"));
+        var result = new ChainValidationResult(true, "{\"identityPublicKey\":\""
+            + Base64.getEncoder().encodeToString(login.getPublic().getEncoded())
+            + "\",\"extraData\":{\"displayName\":\"Fixture\",\"identity\":\"00000000-0000-0000-0000-000000000001\",\"XUID\":\"2535412345678901\"}}");
+        JsonWebSignature jwt = new JsonWebSignature();
+        jwt.setAlgorithmHeaderValue("ES384");
+        jwt.setKey(login.getPrivate());
+        jwt.setPayload("{" + nonceField + "\"GameVersion\":\"26.30\"}");
+        var packet = new LoginPacket();
+        packet.setAuthPayload(payload);
+        packet.setClientJwt(jwt.getCompactSerialization());
+        try (var encryption = mockStatic(EncryptionUtils.class, CALLS_REAL_METHODS);
+             var locale = mockStatic(GeyserLocale.class);
+             var codec = mockStatic(CodecProcessor.class)) {
+            encryption.when(() -> EncryptionUtils.validatePayload(payload)).thenReturn(result);
+            locale.when(() -> GeyserLocale.getLocaleStringLog(anyString())).thenReturn("invalid account");
+            LoginEncryptionUtils.encryptPlayerConnection(session, packet);
+        }
+        if (accepted) {
+            verify(session).setAuthData(any(AuthData.class));
+            verify(session, never()).disconnect(anyString());
+        } else {
+            verify(session, never()).setAuthData(any());
+            verify(session).disconnect(anyString());
+        }
     }
 
     private void run(boolean matching, boolean forwarded, boolean validForwardedFields, boolean validSignature) throws Exception {

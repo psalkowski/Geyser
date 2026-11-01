@@ -69,6 +69,8 @@ public final class BedrockClientData {
     @SerializedName(value = "LanguageCode")
     @Setter
     private String languageCode;
+    @SerializedName(value = "Nonce")
+    private String nonce;
 
     @SerializedName(value = "SkinId")
     private String skinId;

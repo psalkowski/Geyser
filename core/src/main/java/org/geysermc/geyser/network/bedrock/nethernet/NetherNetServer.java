@@ -32,7 +32,9 @@ import io.netty.util.NetUtil;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.netty.channel.nethernet.NetherNetChannelFactory;
+import org.cloudburstmc.netty.channel.nethernet.NetherNetConstants;
 import org.cloudburstmc.netty.channel.nethernet.config.NetherChannelOption;
+import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetDiscoverySignaling;
 import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPServerSignaling;
 import org.cloudburstmc.netty.channel.nethernet.signaling.PongData;
 import org.cloudburstmc.netty.signaling.ProviderClient;
@@ -66,6 +68,7 @@ import org.geysermc.mcprotocollib.network.helper.TransportHelper;
 import tel.schich.libdatachannel.LibDataChannelArchDetect;
 
 import java.io.IOException;
+import java.net.BindException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -73,6 +76,7 @@ import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -120,6 +124,8 @@ public final class NetherNetServer implements EventRegistrar {
      * How long {@link #awaitShutdown()} waits, the window ProviderShutdown keeps the JVM alive for the same stop.
      */
     private static final long SHUTDOWN_WAIT_SECONDS = 20;
+    private static final int LAN_BIND_ATTEMPTS = 20;
+    private static final long LAN_BIND_RETRY_MILLIS = 250;
     /**
      * Whether "nethernet-debug" raised NetherNet's own logs, so a reload with it off lowers them again.
      */
@@ -163,6 +169,11 @@ public final class NetherNetServer implements EventRegistrar {
     private EventLoopGroup inbuiltEventLoopGroup;
     private volatile Channel inbuiltChannel;
     private NetherNetChannelInitialiser inbuiltInitialiser;
+    private final String lanNonce = String.format("%016x", new SecureRandom().nextLong());
+    private NetherNetDiscoverySignaling lanSignaling;
+    private EventLoopGroup lanEventLoopGroup;
+    private Channel lanChannel;
+    private NetherNetChannelInitialiser lanInitialiser;
 
     public NetherNetServer(GeyserImpl geyser) {
         this.geyser = geyser;
@@ -315,6 +326,11 @@ public final class NetherNetServer implements EventRegistrar {
             return;
         }
 
+        // Behind a proxy the peer is the proxy, signing its own assertion. The same
+        // setting already accepts the login chain it forwards
+        TokenTrust tokenTrust = geyser.config().advanced().bedrock().validateBedrockLogin()
+                ? TokenTrust.MINECRAFT_AUTH : TokenTrust.ANY;
+
         // Start up NetherNet
         try {
             signalingBuilder
@@ -322,25 +338,9 @@ public final class NetherNetServer implements EventRegistrar {
                     .setForwardedForProxies(TrustedProxies.parse(geyser.config().advanced().bedrock().signalingTrustedProxies()))
                     // The same HAProxy proxies RakNet takes, applied to the TCP listener
                     .setProxyProtocolProxies(TrustedProxies.parse(geyser.config().advanced().bedrock().haproxyProtocolWhitelistedIps()))
-                    // Behind a proxy the peer is the proxy, signing its own assertion. The same
-                    // setting already accepts the login chain it forwards
-                    .setTokenTrust(geyser.config().advanced().bedrock().validateBedrockLogin()
-                            ? TokenTrust.MINECRAFT_AUTH : TokenTrust.ANY)
-                    .setMotdProvider((host, remoteAddress, client) -> {
-                        // host is the HTTP Host header the client sent, which may be absent
-                        BedrockPong pong = pingResponder.onQuery(GUID, remoteAddress, host);
-
-                        return new PongData.Builder()
-                                .setServerName(pong.motd())
-                                .setLevelName(pong.subMotd())
-                                .setProtocol(pong.protocolVersion())
-                                .setVersion(pong.version())
-                                .setPlayerCount(pong.playerCount())
-                                .setMaxPlayerCount(pong.maximumPlayerCount())
-                                // As BDS sets it from online-mode, telling clients signed in to no Xbox account whether they may join
-                                .setSelfSignedAuth(!geyser.config().advanced().bedrock().validateBedrockLogin())
-                                .build();
-                    });
+                    .setTokenTrust(tokenTrust)
+                    // host is the HTTP Host header the client sent, which may be absent
+                    .setMotdProvider((host, remoteAddress, client) -> pongData(host, remoteAddress).build());
 
             GeyserConfig.SignalingConfig.BuiltinConfig.HttpsConfig https = builtin.https();
             if (!https.certificate().isBlank()) {
@@ -386,7 +386,66 @@ public final class NetherNetServer implements EventRegistrar {
             // Throwable: the WebRTC natives are not available on every platform
             closeInbuiltResources();
             logger().error("Built-in signaling could not start", e);
+            return;
         }
+
+        startLanDiscovery(tokenTrust);
+    }
+
+    private void startLanDiscovery(TokenTrust tokenTrust) {
+        InetSocketAddress discoveryAddress = new InetSocketAddress(geyser.config().bedrock().address(), NetherNetConstants.DISCOVERY_PORT);
+        try {
+            this.lanSignaling = new NetherNetDiscoverySignaling(GUID);
+            lanSignaling.setTokenTrust(tokenTrust);
+            lanSignaling.setMotdProvider((host, remoteAddress, client) -> pongData(null, remoteAddress).setNonce(lanNonce).build());
+
+            this.lanEventLoopGroup = TransportHelper.TRANSPORT_TYPE.eventLoopGroupFactory()
+                .apply(0, new DefaultThreadFactory("NetherNet LAN Discovery", true));
+            this.lanInitialiser = new NetherNetChannelInitialiser(geyser);
+
+            this.lanChannel = bindLanDiscovery(discoveryAddress);
+            logger().info("NetherNet LAN discovery started on UDP port " + NetherNetConstants.DISCOVERY_PORT);
+        } catch (Throwable e) {
+            closeLanResources();
+            logger().warning("NetherNet LAN discovery could not start on " + discoveryAddress
+                + ", so this server will not show under LAN Games: " + e.getMessage());
+        }
+    }
+
+    private Channel bindLanDiscovery(InetSocketAddress address) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return new ServerBootstrap()
+                        .group(lanEventLoopGroup)
+                        .channelFactory(NetherNetChannelFactory.server(new UnsignedAnswerSignaling(lanSignaling)))
+                        .childHandler(lanInitialiser)
+                        .bind(address).sync().channel();
+            } catch (Exception e) {
+                boolean previousSocketStillClosing = e instanceof BindException;
+                if (!previousSocketStillClosing || attempt == LAN_BIND_ATTEMPTS) {
+                    throw e;
+                }
+                Thread.sleep(LAN_BIND_RETRY_MILLIS);
+            }
+        }
+    }
+
+    public boolean isLanNonce(@Nullable String nonce) {
+        return lanNonce.equals(nonce);
+    }
+
+    private PongData.Builder pongData(@Nullable String host, InetSocketAddress remoteAddress) {
+        BedrockPong pong = pingResponder.onQuery(GUID, remoteAddress, host);
+
+        return new PongData.Builder()
+                .setServerName(pong.motd())
+                .setLevelName(pong.subMotd())
+                .setProtocol(pong.protocolVersion())
+                .setVersion(pong.version())
+                .setPlayerCount(pong.playerCount())
+                .setMaxPlayerCount(pong.maximumPlayerCount())
+                // As BDS sets it from online-mode, telling clients signed in to no Xbox account whether they may join
+                .setSelfSignedAuth(!geyser.config().advanced().bedrock().validateBedrockLogin());
     }
 
     /**
@@ -838,6 +897,14 @@ public final class NetherNetServer implements EventRegistrar {
         if (signaling != null) signaling.close();
         if (inbuiltEventLoopGroup != null) inbuiltEventLoopGroup.shutdownGracefully();
         if (inbuiltInitialiser != null) inbuiltInitialiser.getEventLoopGroup().shutdownGracefully();
+        closeLanResources();
+    }
+
+    private void closeLanResources() {
+        if (lanChannel != null) lanChannel.close();
+        if (lanSignaling != null) lanSignaling.close();
+        if (lanEventLoopGroup != null) lanEventLoopGroup.shutdownGracefully();
+        if (lanInitialiser != null) lanInitialiser.getEventLoopGroup().shutdownGracefully();
     }
 
     private void closeNetworkResources() {
