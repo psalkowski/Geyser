@@ -396,6 +396,7 @@ public final class NetherNetServer implements EventRegistrar {
         InetSocketAddress discoveryAddress = new InetSocketAddress(geyser.config().bedrock().address(), NetherNetConstants.DISCOVERY_PORT);
         try {
             this.lanSignaling = new NetherNetDiscoverySignaling(GUID);
+            installReliableLanSignals(lanSignaling);
             lanSignaling.setTokenTrust(tokenTrust);
             lanSignaling.setMotdProvider((host, remoteAddress, client) -> pongData(null, remoteAddress).setNonce(lanNonce).build());
 
@@ -409,6 +410,14 @@ public final class NetherNetServer implements EventRegistrar {
             closeLanResources();
             logger().warning("NetherNet LAN discovery could not start on " + discoveryAddress
                 + ", so this server will not show under LAN Games: " + e.getMessage());
+        }
+    }
+
+    private void installReliableLanSignals(NetherNetDiscoverySignaling signaling) {
+        try {
+            ReliableLanDiscovery.install(signaling, GUID, logger()::info, logger()::warning, logger()::debug);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logger().warning("Bedrock 26.70 and newer will not be able to join over LAN: " + e);
         }
     }
 
